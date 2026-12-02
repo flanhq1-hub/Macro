@@ -59,12 +59,15 @@ class MacroService : AccessibilityService() {
     private lateinit var rowIdle: LinearLayout
     private lateinit var rowSet: LinearLayout
     private lateinit var rowKb: LinearLayout
+    private lateinit var rowSaves: LinearLayout
     private lateinit var rowRec: LinearLayout
     private lateinit var rowPlay: LinearLayout
     private lateinit var tvRep: TextView
     private lateinit var tvInt: TextView
     private lateinit var tvMode: TextView
     private lateinit var tvRad: TextView
+    private lateinit var tvCur: TextView
+    private lateinit var tvMark: TextView
     private lateinit var tvRecTime: TextView
     private lateinit var tvRecCount: TextView
     private lateinit var tvPlay: TextView
@@ -73,6 +76,12 @@ class MacroService : AccessibilityService() {
     private lateinit var catcherLp: WindowManager.LayoutParams
     private var picker: View? = null
     @Volatile private var barRect = Rect()
+
+    private val markers = mutableListOf<TextView>()
+    private var pendingMarker: TextView? = null
+    private var showMarkers = true
+    private var savesOpen = false
+    private var curName = ""
 
     private var barShown = false
     private var collapsed = false
@@ -145,8 +154,55 @@ class MacroService : AccessibilityService() {
         if (recording) stopRecord()
         if (playing) stopPlay()
         removePicker()
+        clearMarkers()
         root?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         barShown = false
+    }
+
+    // ================= الدوائر المرقمة =================
+    private fun addMarker(px: Float, py: Float, n: Int): TextView? {
+        if (!showMarkers || markers.size >= 60) return null
+        val size = dp(34)
+        val v = TextView(this).apply {
+            text = n.toString(); textSize = 13f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(170, 255, 95, 95))
+                setStroke(dp(2), Color.WHITE)
+            }
+        }
+        val mlp = WindowManager.LayoutParams(
+            size, size,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        mlp.gravity = Gravity.TOP or Gravity.START
+        mlp.x = (px - size / 2f).toInt()
+        mlp.y = (py - size / 2f).toInt()
+        return try { wm.addView(v, mlp); markers.add(v); v } catch (_: Exception) { null }
+    }
+
+    private fun removeMarker(v: TextView?) {
+        if (v == null) return
+        markers.remove(v)
+        try { wm.removeView(v) } catch (_: Exception) {}
+    }
+
+    private fun clearMarkers() {
+        markers.toList().forEach { try { wm.removeView(it) } catch (_: Exception) {} }
+        markers.clear()
+        pendingMarker = null
+    }
+
+    private fun showAllMarkers(list: List<Stroke>) {
+        clearMarkers()
+        list.sortedBy { it.start }.forEachIndexed { i, s ->
+            addMarker(s.pts.first().x, s.pts.first().y, i + 1)
+        }
     }
 
     // ================= الكيبورد =================
@@ -260,11 +316,19 @@ class MacroService : AccessibilityService() {
         tvInt = tv("500", 15f)
         tvMode = tv("", 14f) { toggleMode() }
         tvRad = tv("80", 15f)
+        tvCur = tv("", 12f)
+        tvMark = tv("", 13f) {
+            showMarkers = !showMarkers
+            if (!showMarkers) clearMarkers()
+            setLabels(); save()
+        }
         tvRecTime = tv("00:00", 16f)
         tvRecCount = tv("حركات: 0", 12f)
         tvPlay = tv("", 14f)
         btnPause = tv("⏸", 20f) { togglePause() }
         bubble = tv("«", 22f) { collapsed = false; updateUi() }
+
+        rowSaves = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         rowIdle = hor(
             tv("»", 22f) { collapsed = true; updateUi() },
@@ -296,6 +360,13 @@ class MacroService : AccessibilityService() {
             ))
             addView(hor(tv("الوضع", 13f), tvMode))
             addView(rowKb)
+            addView(hor(
+                tv("💾 حفظ", 13f) { saveCurrent() },
+                tv("📂 المحفوظات", 13f) { savesOpen = !savesOpen; refreshSaves(); updateUi() },
+                tvMark
+            ))
+            addView(tvCur)
+            addView(rowSaves)
         }
 
         rowRec = LinearLayout(this).apply {
@@ -329,6 +400,7 @@ class MacroService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START; x = dp(20); y = dp(160) }
 
+        refreshSaves()
         setLabels()
         updateUi()
     }
@@ -354,6 +426,7 @@ class MacroService : AccessibilityService() {
         vis(rowIdle, !collapsed && idle)
         vis(rowSet, !collapsed && idle && settingsOpen)
         vis(rowKb, modeIdx == 2)
+        vis(rowSaves, savesOpen)
         vis(rowRec, recording)
         vis(rowPlay, playing)
         btnPause.text = if (paused) "▶" else "⏸"
@@ -366,6 +439,8 @@ class MacroService : AccessibilityService() {
         tvInt.text = intervalMs.toString()
         tvRad.text = radDp.toString()
         tvMode.text = when (modeIdx) { 1 -> "⚡ فوري"; 2 -> "⌨ كيبورد"; else -> "طبقة شفافة" }
+        tvCur.text = if (curName.isBlank()) "الحالي: غير محفوظ" else "الحالي: $curName"
+        tvMark.text = if (showMarkers) "الدوائر ✔" else "الدوائر ✖"
     }
 
     private fun chRep(d: Int) { repeatTarget = maxOf(0, repeatTarget + d); setLabels(); save() }
@@ -461,6 +536,9 @@ class MacroService : AccessibilityService() {
         useKeys = modeIdx == 2
         useLive = modeIdx == 1 && shizukuReady()
         if (modeIdx == 1 && !useLive) toast("Shizuku غير جاهز، استخدمت الطبقة الشفافة")
+        clearMarkers()
+        curName = ""
+        setLabels()
         cpts.clear(); kev.clear(); held.clear()
         if (useKeys) { segs.clear(); synchronized(taps) { taps.clear() } }
         else synchronized(strokes) { strokes.clear() }
@@ -482,6 +560,7 @@ class MacroService : AccessibilityService() {
         try { recProc?.destroy() } catch (_: Throwable) {}
         recProc = null
         removeCatcher()
+        clearMarkers()
         recording = false; paused = false
         if (useKeys) {
             finalizeKeys(endT)
@@ -529,6 +608,7 @@ class MacroService : AccessibilityService() {
             val tapT = tk?.start ?: -1L
             if (tk != null && tapT >= keyT) {
                 synchronized(taps) { if (taps.isNotEmpty()) taps.removeAt(taps.size - 1) }
+                removeMarker(markers.lastOrNull())
             } else if (ld >= 0) {
                 val code = kev[ld].code
                 kev.removeAt(ld)
@@ -538,7 +618,10 @@ class MacroService : AccessibilityService() {
                 held.remove(code)
             }
         } else {
-            synchronized(strokes) { if (strokes.isNotEmpty()) strokes.removeAt(strokes.size - 1) }
+            val removed = synchronized(strokes) {
+                if (strokes.isNotEmpty()) { strokes.removeAt(strokes.size - 1); true } else false
+            }
+            if (removed) removeMarker(markers.lastOrNull())
         }
         updateUi()
     }
@@ -580,6 +663,9 @@ class MacroService : AccessibilityService() {
             MotionEvent.ACTION_DOWN -> {
                 cpts.clear(); curDown = e.downTime
                 cpts.add(Pt(0, e.rawX, e.rawY))
+                removeMarker(pendingMarker)
+                val n = (if (useKeys) taps.size else strokes.size) + 1
+                pendingMarker = addMarker(e.rawX, e.rawY, n)
             }
             MotionEvent.ACTION_MOVE ->
                 if (cpts.isNotEmpty()) cpts.add(Pt(e.eventTime - curDown, e.rawX, e.rawY))
@@ -588,13 +674,19 @@ class MacroService : AccessibilityService() {
                 val s = Stroke(maxOf(curDown - recStart - pausedTotal, 0L), cpts.toList())
                 cpts.clear()
                 if (useKeys) {
-                    if (isTapLike(s)) taps.add(s)
-                    else toast("في وضع الكيبورد ينحفظ الضغط القصير فقط")
-                } else strokes.add(s)
+                    if (isTapLike(s)) { taps.add(s); pendingMarker = null }
+                    else {
+                        removeMarker(pendingMarker); pendingMarker = null
+                        toast("في وضع الكيبورد ينحفظ الضغط القصير فقط")
+                    }
+                } else { strokes.add(s); pendingMarker = null }
                 updateUi()
                 passThrough(s)
             }
-            MotionEvent.ACTION_CANCEL -> cpts.clear()
+            MotionEvent.ACTION_CANCEL -> {
+                cpts.clear()
+                removeMarker(pendingMarker); pendingMarker = null
+            }
         }
     }
 
@@ -677,6 +769,9 @@ class MacroService : AccessibilityService() {
                 if (up[s]) {
                     if (act[s] && !skip[s] && raw[s]!!.isNotEmpty()) {
                         strokes.add(Stroke(st[s], raw[s]!!.toList()))
+                        val fp = raw[s]!!.first()
+                        val n = strokes.size
+                        main.post { addMarker(fp.x, fp.y, n) }
                     }
                     act[s] = false; up[s] = false
                 }
@@ -720,6 +815,7 @@ class MacroService : AccessibilityService() {
         if (list.isEmpty()) { toast("ما فيه تسجيل، اضغط ⏺ أول"); return }
         clusters = buildClusters(list)
         playing = true; loops = 0; prevEnd = 0L; playStart = SystemClock.uptimeMillis()
+        showAllMarkers(list)
         updateUi()
         main.removeCallbacks(ticker); main.post(ticker)
         runCluster(0)
@@ -729,6 +825,7 @@ class MacroService : AccessibilityService() {
         playing = false
         main.removeCallbacksAndMessages(null)
         releaseHeld()
+        clearMarkers()
         updateUi()
     }
 
@@ -833,6 +930,7 @@ class MacroService : AccessibilityService() {
         pieces = if (segs.isEmpty()) emptyList() else buildPieces()
         if (pieces.isEmpty() && tapList.isEmpty()) { toast("ما فيه حركة صالحة"); return }
         playing = true; loops = 0; playStart = SystemClock.uptimeMillis()
+        if (tapList.isNotEmpty()) showAllMarkers(tapList)
         updateUi()
         main.removeCallbacks(ticker); main.post(ticker)
         beginLoop()
@@ -943,6 +1041,74 @@ class MacroService : AccessibilityService() {
         } catch (_: Exception) {}
     }
 
+    // ================= حفظ الماكروهات =================
+    private fun ids(): List<String> =
+        (prefs.getString("mids", "") ?: "").split(",").filter { it.isNotBlank() }
+
+    private fun saveCurrent() {
+        val has = synchronized(strokes) { strokes.isNotEmpty() } ||
+            synchronized(taps) { taps.isNotEmpty() } || segs.isNotEmpty()
+        if (!has) { toast("ما فيه تسجيل تحفظه"); return }
+        val id = System.currentTimeMillis().toString()
+        val n = prefs.getInt("mcount", 0) + 1
+        val name = "ماكرو $n"
+        prefs.edit()
+            .putString("mn_$id", name)
+            .putString("ms_$id", encode(synchronized(strokes) { strokes.toList() }))
+            .putString("mt_$id", encode(synchronized(taps) { taps.toList() }))
+            .putString("mg_$id", encodeSegs())
+            .putInt("mm_$id", modeIdx)
+            .putString("mj_$id", "$joyX,$joyY,$radDp")
+            .putString("mids", (ids() + id).joinToString(","))
+            .putInt("mcount", n)
+            .apply()
+        curName = name
+        toast("تم حفظ «$name»")
+        save(); refreshSaves(); setLabels()
+    }
+
+    private fun loadMacro(id: String) {
+        if (recording || playing) return
+        try {
+            synchronized(strokes) { strokes.clear(); decode(prefs.getString("ms_$id", "") ?: "", strokes) }
+            synchronized(taps) { taps.clear(); decode(prefs.getString("mt_$id", "") ?: "", taps) }
+            decodeSegs(prefs.getString("mg_$id", "") ?: "")
+            modeIdx = prefs.getInt("mm_$id", 0)
+            val j = (prefs.getString("mj_$id", "") ?: "").split(",")
+            if (j.size == 3) { joyX = j[0].toFloat(); joyY = j[1].toFloat(); radDp = j[2].toInt() }
+            curName = prefs.getString("mn_$id", "") ?: ""
+            save(); setLabels(); updateUi()
+            toast("تم تحميل «$curName»")
+        } catch (_: Exception) { toast("تعذر تحميل الماكرو") }
+    }
+
+    private fun deleteMacro(id: String) {
+        val name = prefs.getString("mn_$id", "") ?: ""
+        prefs.edit()
+            .remove("mn_$id").remove("ms_$id").remove("mt_$id")
+            .remove("mg_$id").remove("mm_$id").remove("mj_$id")
+            .putString("mids", ids().filter { it != id }.joinToString(","))
+            .apply()
+        if (name == curName) curName = ""
+        refreshSaves(); setLabels()
+    }
+
+    private fun refreshSaves() {
+        rowSaves.removeAllViews()
+        val list = ids().reversed().take(6)
+        if (list.isEmpty()) {
+            rowSaves.addView(tv("ما فيه ماكروهات محفوظة", 12f))
+            return
+        }
+        for (id in list) {
+            val name = prefs.getString("mn_$id", "؟") ?: "؟"
+            rowSaves.addView(hor(
+                tv("📂 $name", 14f) { loadMacro(id) },
+                tv("🗑", 16f) { deleteMacro(id) }
+            ))
+        }
+    }
+
     // ================= الحفظ =================
     private fun encode(list: List<Stroke>): String {
         val sb = StringBuilder()
@@ -966,19 +1132,33 @@ class MacroService : AccessibilityService() {
         }
     }
 
+    private fun encodeSegs(): String =
+        segs.joinToString(";") { "${it.start},${it.end},${it.dx},${it.dy}" }
+
+    private fun decodeSegs(st: String) {
+        segs.clear()
+        for (part in st.split(";")) {
+            if (part.isBlank()) continue
+            val f = part.split(",")
+            segs.add(Seg(f[0].toLong(), f[1].toLong(), f[2].toInt(), f[3].toInt()))
+        }
+    }
+
     private fun save() {
         val sl = synchronized(strokes) { strokes.toList() }
         val tl = synchronized(taps) { taps.toList() }
         prefs.edit()
             .putString("strokes", encode(sl))
             .putString("taps", encode(tl))
-            .putString("segs", segs.joinToString(";") { "${it.start},${it.end},${it.dx},${it.dy}" })
+            .putString("segs", encodeSegs())
             .putInt("rep", repeatTarget)
             .putLong("int", intervalMs)
             .putInt("mode", modeIdx)
             .putFloat("joyX", joyX)
             .putFloat("joyY", joyY)
             .putInt("rad", radDp)
+            .putBoolean("mark", showMarkers)
+            .putString("cur", curName)
             .apply()
     }
 
@@ -990,13 +1170,9 @@ class MacroService : AccessibilityService() {
             joyX = prefs.getFloat("joyX", -1f)
             joyY = prefs.getFloat("joyY", -1f)
             radDp = prefs.getInt("rad", 80)
-            segs.clear()
-            val st = prefs.getString("segs", "") ?: ""
-            for (part in st.split(";")) {
-                if (part.isBlank()) continue
-                val f = part.split(",")
-                segs.add(Seg(f[0].toLong(), f[1].toLong(), f[2].toInt(), f[3].toInt()))
-            }
+            showMarkers = prefs.getBoolean("mark", true)
+            curName = prefs.getString("cur", "") ?: ""
+            decodeSegs(prefs.getString("segs", "") ?: "")
             synchronized(strokes) { strokes.clear(); decode(prefs.getString("strokes", "") ?: "", strokes) }
             synchronized(taps) { taps.clear(); decode(prefs.getString("taps", "") ?: "", taps) }
         } catch (_: Exception) {
