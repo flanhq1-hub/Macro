@@ -17,6 +17,7 @@ import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -37,29 +38,40 @@ class MacroService : AccessibilityService() {
     class Stroke(val start: Long, val pts: List<Pt>) {
         val dur: Long get() = maxOf(pts.last().t, 1L)
     }
+    class Kev(val t: Long, val code: Int, val down: Boolean)
+    class Seg(val start: Long, val end: Long, val dx: Int, val dy: Int)
+    class Piece(val x0: Float, val y0: Float, val x1: Float, val y1: Float,
+                val dur: Long, val cont: Boolean, val abs: Long)
 
     private val RED = Color.rgb(255, 95, 95)
     private val main = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
     private val prefs by lazy { getSharedPreferences("macro", Context.MODE_PRIVATE) }
     private val strokes = java.util.Collections.synchronizedList(mutableListOf<Stroke>())
+    private val taps = java.util.Collections.synchronizedList(mutableListOf<Stroke>())
+    private val kev = mutableListOf<Kev>()
+    private val segs = mutableListOf<Seg>()
+    private val held = linkedSetOf<Int>()
 
     private var root: DragBar? = null
     private lateinit var lp: WindowManager.LayoutParams
     private lateinit var bubble: TextView
     private lateinit var rowIdle: LinearLayout
     private lateinit var rowSet: LinearLayout
+    private lateinit var rowKb: LinearLayout
     private lateinit var rowRec: LinearLayout
     private lateinit var rowPlay: LinearLayout
     private lateinit var tvRep: TextView
     private lateinit var tvInt: TextView
     private lateinit var tvMode: TextView
+    private lateinit var tvRad: TextView
     private lateinit var tvRecTime: TextView
     private lateinit var tvRecCount: TextView
     private lateinit var tvPlay: TextView
     private lateinit var btnPause: TextView
     private var catcher: View? = null
     private lateinit var catcherLp: WindowManager.LayoutParams
+    private var picker: View? = null
     @Volatile private var barRect = Rect()
 
     private var barShown = false
@@ -73,8 +85,9 @@ class MacroService : AccessibilityService() {
     private var pausedTotal = 0L
     private var repeatTarget = 0
     private var intervalMs = 500L
-    private var liveMode = false
+    private var modeIdx = 0          // 0 طبقة شفافة، 1 فوري، 2 كيبورد
     private var useLive = false
+    private var useKeys = false
     @Volatile private var liveRunning = false
     private var recProc: Process? = null
     private var loops = 0
@@ -83,6 +96,15 @@ class MacroService : AccessibilityService() {
     private var prevEnd = 0L
     private val cpts = mutableListOf<Pt>()
     private var curDown = 0L
+    private var joyX = -1f
+    private var joyY = -1f
+    private var radDp = 80
+    private var pieces: List<Piece> = emptyList()
+    private var tapList: List<Stroke> = emptyList()
+    private var tapFired = BooleanArray(0)
+    private var lastKeyStroke: GestureDescription.StrokeDescription? = null
+    private var lastEndX = 0f
+    private var lastEndY = 0f
 
     // ================= دورة حياة الخدمة =================
     override fun onServiceConnected() {
@@ -122,8 +144,66 @@ class MacroService : AccessibilityService() {
     fun hideBar() {
         if (recording) stopRecord()
         if (playing) stopPlay()
+        removePicker()
         root?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         barShown = false
+    }
+
+    // ================= الكيبورد =================
+    private fun isMoveKey(c: Int) = when (c) {
+        KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_D,
+        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+        KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> true
+        else -> false
+    }
+
+    private fun vec(keys: Collection<Int>): Pair<Int, Int> {
+        var dx = 0; var dy = 0
+        for (k in keys) when (k) {
+            KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_DPAD_UP -> dy -= 1
+            KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_DPAD_DOWN -> dy += 1
+            KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_DPAD_LEFT -> dx -= 1
+            KeyEvent.KEYCODE_D, KeyEvent.KEYCODE_DPAD_RIGHT -> dx += 1
+        }
+        return Pair(dx.coerceIn(-1, 1), dy.coerceIn(-1, 1))
+    }
+
+    // نمرر المفاتيح للعبة دائمًا (return false) ونسجل بس مفاتيح الحركة
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (!(recording && useKeys) || !isMoveKey(event.keyCode)) return false
+        val t = SystemClock.uptimeMillis() - recStart - pausedTotal
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            if (!paused && event.repeatCount == 0 && held.add(event.keyCode))
+                kev.add(Kev(t, event.keyCode, true))
+        } else if (event.action == KeyEvent.ACTION_UP) {
+            if (held.remove(event.keyCode)) kev.add(Kev(t, event.keyCode, false))
+        }
+        return false
+    }
+
+    private fun finalizeKeys(endT: Long) {
+        val h = linkedSetOf<Int>()
+        var segStart = 0L
+        var cur = Pair(0, 0)
+        val out = mutableListOf<Seg>()
+        for (e in kev.sortedBy { it.t }) {
+            if (e.down) h.add(e.code) else h.remove(e.code)
+            val nv = vec(h)
+            if (nv != cur) {
+                if (cur != Pair(0, 0)) out.add(Seg(segStart, e.t, cur.first, cur.second))
+                segStart = e.t; cur = nv
+            }
+        }
+        if (cur != Pair(0, 0)) out.add(Seg(segStart, maxOf(endT, segStart + 20), cur.first, cur.second))
+        val kept = out.filter { it.end - it.start >= 20 }
+        val tapStarts = synchronized(taps) { taps.map { it.start } }
+        val base = (kept.map { it.start } + tapStarts).minOrNull() ?: 0L
+        segs.clear()
+        kept.forEach { segs.add(Seg(it.start - base, it.end - base, it.dx, it.dy)) }
+        synchronized(taps) {
+            val shifted = taps.map { Stroke(maxOf(it.start - base, 0L), it.pts) }
+            taps.clear(); taps.addAll(shifted)
+        }
     }
 
     // ================= الواجهة =================
@@ -179,6 +259,7 @@ class MacroService : AccessibilityService() {
         tvRep = tv("∞", 15f)
         tvInt = tv("500", 15f)
         tvMode = tv("", 14f) { toggleMode() }
+        tvRad = tv("80", 15f)
         tvRecTime = tv("00:00", 16f)
         tvRecCount = tv("حركات: 0", 12f)
         tvPlay = tv("", 14f)
@@ -193,6 +274,15 @@ class MacroService : AccessibilityService() {
             tv("⚙", 20f) { settingsOpen = !settingsOpen; updateUi() }
         )
 
+        rowKb = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(hor(
+                tv("📍 نقطة العصا", 13f) { pickJoystick() },
+                tv("نصف القطر", 13f),
+                tv("−", 20f) { chRad(-10) }, tvRad, tv("+", 20f) { chRad(10) }
+            ))
+        }
+
         rowSet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(hor(
@@ -205,6 +295,7 @@ class MacroService : AccessibilityService() {
                 tv("−", 20f) { chInt(-100) }, tvInt, tv("+", 20f) { chInt(100) }
             ))
             addView(hor(tv("الوضع", 13f), tvMode))
+            addView(rowKb)
         }
 
         rowRec = LinearLayout(this).apply {
@@ -250,38 +341,42 @@ class MacroService : AccessibilityService() {
         barRect = Rect(l[0] - m, l[1] - m, l[0] + r.width + m, l[1] + r.height + m)
     }
 
+    private fun countText(): String {
+        val base = if (useKeys) "ضغطات: ${kev.count { it.down }} ⌨   لمسات: ${taps.size}"
+        else "حركات: ${strokes.size}" + (if (useLive) "  ⚡" else "")
+        return base + if (paused) "  (متوقف مؤقتًا)" else ""
+    }
+
     private fun updateUi() {
         fun vis(v: View, b: Boolean) { v.visibility = if (b) View.VISIBLE else View.GONE }
         val idle = !recording && !playing
         vis(bubble, collapsed && idle)
         vis(rowIdle, !collapsed && idle)
         vis(rowSet, !collapsed && idle && settingsOpen)
+        vis(rowKb, modeIdx == 2)
         vis(rowRec, recording)
         vis(rowPlay, playing)
         btnPause.text = if (paused) "▶" else "⏸"
-        tvRecCount.text = "حركات: ${strokes.size}" + (if (paused) "  (متوقف مؤقتًا)" else "") +
-            (if (useLive) "  ⚡" else "")
+        tvRecCount.text = countText()
         root?.post { updateBarRect() }
     }
 
     private fun setLabels() {
         tvRep.text = if (repeatTarget == 0) "∞" else repeatTarget.toString()
         tvInt.text = intervalMs.toString()
-        tvMode.text = if (liveMode) "⚡ فوري" else "طبقة شفافة"
+        tvRad.text = radDp.toString()
+        tvMode.text = when (modeIdx) { 1 -> "⚡ فوري"; 2 -> "⌨ كيبورد"; else -> "طبقة شفافة" }
     }
 
     private fun chRep(d: Int) { repeatTarget = maxOf(0, repeatTarget + d); setLabels(); save() }
     private fun chInt(d: Int) { intervalMs = maxOf(0L, intervalMs + d); setLabels(); save() }
+    private fun chRad(d: Int) { radDp = (radDp + d).coerceIn(20, 250); setLabels(); save() }
 
     private fun toggleMode() {
-        if (!liveMode) {
-            if (!shizukuReady()) {
-                toast("Shizuku غير جاهز: شغّله وامنحه الصلاحية من التطبيق أولًا")
-                return
-            }
-            liveMode = true
-        } else liveMode = false
-        setLabels(); save()
+        var n = (modeIdx + 1) % 3
+        if (n == 1 && !shizukuReady()) n = 2
+        modeIdx = n
+        setLabels(); updateUi(); save()
     }
 
     private fun fmt(ms: Long): String {
@@ -295,8 +390,7 @@ class MacroService : AccessibilityService() {
             if (recording) {
                 val now = if (paused) pausedAt else SystemClock.uptimeMillis()
                 tvRecTime.text = fmt(now - recStart - pausedTotal)
-                tvRecCount.text = "حركات: ${strokes.size}" + (if (paused) "  (متوقف مؤقتًا)" else "") +
-                    (if (useLive) "  ⚡" else "")
+                tvRecCount.text = countText()
             }
             if (playing) {
                 tvPlay.text = "⏱ ${fmt(SystemClock.uptimeMillis() - playStart)}\n🔁 $loops" +
@@ -325,16 +419,57 @@ class MacroService : AccessibilityService() {
         return Triple(dm.widthPixels, dm.heightPixels, d.rotation)
     }
 
+    // ================= نقطة العصا =================
+    private fun pickJoystick() {
+        settingsOpen = false; updateUi()
+        removePicker()
+        val v = View(this)
+        v.setBackgroundColor(Color.argb(60, 0, 150, 255))
+        v.setOnTouchListener { _, e ->
+            if (e.actionMasked == MotionEvent.ACTION_UP) {
+                joyX = e.rawX; joyY = e.rawY; save()
+                removePicker()
+                toast("تم تحديد نقطة العصا ✅")
+            }
+            true
+        }
+        val plp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        wm.addView(v, plp)
+        picker = v
+        root?.let {
+            try { wm.removeView(it) } catch (_: Exception) {}
+            wm.addView(it, lp)
+        }
+        toast("المس مكان بداية العصا في اللعبة")
+    }
+
+    private fun removePicker() {
+        picker?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        picker = null
+    }
+
     // ================= التسجيل =================
     private fun startRecord() {
         if (playing) stopPlay()
-        synchronized(strokes) { strokes.clear() }
-        cpts.clear()
+        useKeys = modeIdx == 2
+        useLive = modeIdx == 1 && shizukuReady()
+        if (modeIdx == 1 && !useLive) toast("Shizuku غير جاهز، استخدمت الطبقة الشفافة")
+        cpts.clear(); kev.clear(); held.clear()
+        if (useKeys) { segs.clear(); synchronized(taps) { taps.clear() } }
+        else synchronized(strokes) { strokes.clear() }
         recording = true; paused = false
         recStart = SystemClock.uptimeMillis(); pausedTotal = 0L
-        useLive = liveMode && shizukuReady()
-        if (liveMode && !useLive) toast("Shizuku غير جاهز، استخدمت الطبقة الشفافة")
-        if (useLive) startLive() else addCatcher()
+        if (useKeys) {
+            addCatcher()
+            toast("سجّل: WASD بالكيبورد + ضغطات قصيرة بإصبعك")
+        } else if (useLive) startLive() else addCatcher()
         updateUi()
         main.removeCallbacks(ticker); main.post(ticker)
     }
@@ -342,20 +477,27 @@ class MacroService : AccessibilityService() {
     private fun stopRecord() {
         if (!recording) return
         if (paused) pausedTotal += SystemClock.uptimeMillis() - pausedAt
+        val endT = SystemClock.uptimeMillis() - recStart - pausedTotal
         liveRunning = false
         try { recProc?.destroy() } catch (_: Throwable) {}
         recProc = null
         removeCatcher()
         recording = false; paused = false
-        synchronized(strokes) {
-            if (strokes.isNotEmpty()) {
-                val base = strokes.minOf { it.start }
-                val fixed = strokes.map { Stroke(it.start - base, it.pts) }
-                strokes.clear(); strokes.addAll(fixed)
+        if (useKeys) {
+            finalizeKeys(endT)
+            held.clear()
+        } else {
+            synchronized(strokes) {
+                if (strokes.isNotEmpty()) {
+                    val base = strokes.minOf { it.start }
+                    val fixed = strokes.map { Stroke(it.start - base, it.pts) }
+                    strokes.clear(); strokes.addAll(fixed)
+                }
             }
         }
         save()
-        toast("تم حفظ ${strokes.size} حركة")
+        toast(if (useKeys) "تم حفظ ${segs.size} حركة كيبورد و ${taps.size} لمسة"
+              else "تم حفظ ${strokes.size} حركة")
         useLive = false
         updateUi()
     }
@@ -365,6 +507,11 @@ class MacroService : AccessibilityService() {
         if (!paused) {
             paused = true; pausedAt = SystemClock.uptimeMillis()
             cpts.clear()
+            if (useKeys) {
+                val t = pausedAt - recStart - pausedTotal
+                for (k in held.toList()) kev.add(Kev(t, k, false))
+                held.clear()
+            }
             if (!useLive) removeCatcher()
         } else {
             pausedTotal += SystemClock.uptimeMillis() - pausedAt
@@ -375,11 +522,28 @@ class MacroService : AccessibilityService() {
     }
 
     private fun undo() {
-        synchronized(strokes) { if (strokes.isNotEmpty()) strokes.removeAt(strokes.size - 1) }
+        if (useKeys) {
+            val ld = kev.indexOfLast { it.down }
+            val tk = synchronized(taps) { taps.lastOrNull() }
+            val keyT = if (ld >= 0) kev[ld].t else -1L
+            val tapT = tk?.start ?: -1L
+            if (tk != null && tapT >= keyT) {
+                synchronized(taps) { if (taps.isNotEmpty()) taps.removeAt(taps.size - 1) }
+            } else if (ld >= 0) {
+                val code = kev[ld].code
+                kev.removeAt(ld)
+                var j = ld
+                while (j < kev.size && !(!kev[j].down && kev[j].code == code)) j++
+                if (j < kev.size) kev.removeAt(j)
+                held.remove(code)
+            }
+        } else {
+            synchronized(strokes) { if (strokes.isNotEmpty()) strokes.removeAt(strokes.size - 1) }
+        }
         updateUi()
     }
 
-    // ---------- الوضع الشفاف ----------
+    // ---------- طبقة التقاط اللمس ----------
     private fun addCatcher() {
         val v = View(this)
         v.setBackgroundColor(Color.argb(20, 255, 0, 0))
@@ -405,6 +569,12 @@ class MacroService : AccessibilityService() {
         catcher = null
     }
 
+    private fun isTapLike(s: Stroke): Boolean {
+        val f = s.pts.first()
+        val move = s.pts.maxOf { hypot(it.x - f.x, it.y - f.y) }
+        return s.dur <= 600L && move <= dp(24)
+    }
+
     private fun onCatch(e: MotionEvent) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -415,9 +585,12 @@ class MacroService : AccessibilityService() {
                 if (cpts.isNotEmpty()) cpts.add(Pt(e.eventTime - curDown, e.rawX, e.rawY))
             MotionEvent.ACTION_UP -> if (cpts.isNotEmpty()) {
                 cpts.add(Pt(maxOf(e.eventTime - curDown, 1L), e.rawX, e.rawY))
-                val s = Stroke(curDown - recStart - pausedTotal, cpts.toList())
+                val s = Stroke(maxOf(curDown - recStart - pausedTotal, 0L), cpts.toList())
                 cpts.clear()
-                strokes.add(s)
+                if (useKeys) {
+                    if (isTapLike(s)) taps.add(s)
+                    else toast("في وضع الكيبورد ينحفظ الضغط القصير فقط")
+                } else strokes.add(s)
                 updateUi()
                 passThrough(s)
             }
@@ -425,6 +598,7 @@ class MacroService : AccessibilityService() {
         }
     }
 
+    // يعيد الحركة على اللعبة بعد ما ترفع إصبعك عشان تشوف نتيجتها
     private fun passThrough(s: Stroke) {
         val v = catcher ?: return
         catcherLp.flags = catcherLp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -493,7 +667,6 @@ class MacroService : AccessibilityService() {
                     act[s] = true; down[s] = false; dirty[s] = true
                     raw[s] = mutableListOf(); st[s] = t
                     val (sx, sy) = conv(x[s], y[s])
-                    // لمسات القائمة العائمة وأثناء الإيقاف المؤقت ما تنحفظ
                     skip[s] = paused || barRect.contains(sx.toInt(), sy.toInt())
                 }
                 if (act[s] && dirty[s]) {
@@ -542,6 +715,7 @@ class MacroService : AccessibilityService() {
 
     private fun startPlay() {
         if (recording) stopRecord()
+        if (modeIdx == 2) { startPlayKeys(); return }
         val list = synchronized(strokes) { strokes.toList() }
         if (list.isEmpty()) { toast("ما فيه تسجيل، اضغط ⏺ أول"); return }
         clusters = buildClusters(list)
@@ -554,6 +728,7 @@ class MacroService : AccessibilityService() {
     private fun stopPlay() {
         playing = false
         main.removeCallbacksAndMessages(null)
+        releaseHeld()
         updateUi()
     }
 
@@ -607,20 +782,203 @@ class MacroService : AccessibilityService() {
         }, null)
     }
 
+    private fun fireTap(t: Stroke) { dispatchList(listOf(t), t.start) {} }
+
+    // ---------- إعادة حركة الكيبورد (سحب على العصا) + اللمسات ----------
+    private fun buildPieces(): List<Piece> {
+        val (w, h, _) = screenInfo()
+        val cxp = if (joyX >= 0) joyX else w * 0.2f
+        val cyp = if (joyY >= 0) joyY else h * 0.72f
+        val r = radDp * resources.displayMetrics.density
+        val list = segs.sortedBy { it.start }
+        val out = mutableListOf<Piece>()
+        var lastX = cxp; var lastY = cyp; var inStroke = false
+        for ((i, s) in list.withIndex()) {
+            val len = hypot(s.dx.toFloat(), s.dy.toFloat())
+            if (len == 0f) continue
+            val tx = (cxp + s.dx / len * r).coerceIn(1f, w - 2f)
+            val ty = (cyp + s.dy / len * r).coerceIn(1f, h - 2f)
+            val tx1 = if (tx < w - 3f) tx + 1f else tx - 1f
+            val dur = maxOf(s.end - s.start, 30L)
+            val next = list.getOrNull(i + 1)
+            val gap = if (next != null) maxOf(next.start - (s.start + dur), 0L) else 0L
+            val contNext = next != null && gap <= 80L
+            val sx = if (inStroke) lastX else cxp
+            val sy = if (inStroke) lastY else cyp
+            val ramp = minOf(60L, dur)
+            val sp = mutableListOf<Piece>()
+            var abs = s.start
+            sp.add(Piece(sx, sy, tx, ty, ramp, true, abs)); abs += ramp
+            var remain = dur - ramp
+            var curX = tx
+            while (remain > 0) {
+                val d = minOf(remain, 50000L); remain -= d
+                val toX = if (curX == tx) tx1 else tx
+                sp.add(Piece(curX, ty, toX, ty, d, true, abs)); abs += d
+                curX = toX
+            }
+            val last = sp.last()
+            sp[sp.size - 1] = Piece(last.x0, last.y0, last.x1, last.y1, last.dur, contNext, last.abs)
+            out.addAll(sp)
+            inStroke = contNext
+            lastX = last.x1; lastY = last.y1
+        }
+        return out
+    }
+
+    private fun startPlayKeys() {
+        tapList = synchronized(taps) { taps.sortedBy { it.start } }
+        tapFired = BooleanArray(tapList.size)
+        if (segs.isEmpty() && tapList.isEmpty()) { toast("ما فيه تسجيل كيبورد، اضغط ⏺ أول"); return }
+        pieces = if (segs.isEmpty()) emptyList() else buildPieces()
+        if (pieces.isEmpty() && tapList.isEmpty()) { toast("ما فيه حركة صالحة"); return }
+        playing = true; loops = 0; playStart = SystemClock.uptimeMillis()
+        updateUi()
+        main.removeCallbacks(ticker); main.post(ticker)
+        beginLoop()
+    }
+
+    private fun beginLoop() {
+        if (!playing) return
+        java.util.Arrays.fill(tapFired, false)
+        if (pieces.isEmpty()) {
+            var endT = 0L
+            for ((k, t) in tapList.withIndex()) {
+                tapFired[k] = true
+                main.postDelayed({ if (playing) fireTap(t) }, t.start)
+                endT = maxOf(endT, t.start + t.dur)
+            }
+            main.postDelayed({ endLoop() }, endT + 50)
+            return
+        }
+        val a0 = pieces[0].abs
+        for ((k, t) in tapList.withIndex()) {
+            if (t.start < a0) {
+                tapFired[k] = true
+                main.postDelayed({ if (playing) fireTap(t) }, t.start)
+            }
+        }
+        main.postDelayed({ dispatchPiece(0, null) }, a0)
+    }
+
+    private fun endLoop() {
+        if (!playing) return
+        loops++
+        if (repeatTarget > 0 && loops >= repeatTarget) {
+            val n = loops
+            stopPlay(); toast("انتهى: $n دورة"); return
+        }
+        main.postDelayed({ beginLoop() }, intervalMs)
+    }
+
+    private fun dispatchPiece(i: Int, prev: GestureDescription.StrokeDescription?) {
+        if (!playing) return
+        val p = pieces[i]
+        val path = Path().apply { moveTo(p.x0, p.y0); lineTo(p.x1, p.y1) }
+        val sd = try {
+            if (prev == null) GestureDescription.StrokeDescription(path, 0, p.dur, p.cont)
+            else prev.continueStroke(path, 0, p.dur, p.cont)
+        } catch (e: Exception) {
+            stopPlay(); toast("تعذر تنفيذ الحركة: ${e.message}"); return
+        }
+        lastKeyStroke = if (p.cont) sd else null
+        lastEndX = p.x1; lastEndY = p.y1
+
+        // نحط اللمسات اللي وقتها داخل هذي القطعة في نفس الإيماءة عشان ما تقطع حركة العصا
+        val b = GestureDescription.Builder().addStroke(sd)
+        val (w, h, _) = screenInfo()
+        val nextAbs = if (p.cont && i + 1 < pieces.size) pieces[i + 1].abs else p.abs + p.dur
+        for ((k, t) in tapList.withIndex()) {
+            if (tapFired[k]) continue
+            if (t.start >= p.abs && t.start < nextAbs) {
+                tapFired[k] = true
+                val d = minOf(t.dur, p.dur).coerceAtLeast(1L)
+                val off = minOf(t.start - p.abs, p.dur - d).coerceAtLeast(0L)
+                try {
+                    b.addStroke(GestureDescription.StrokeDescription(path(t, w, h), off, d))
+                } catch (_: Exception) {}
+            }
+        }
+
+        val ok = dispatchGesture(b.build(), object : GestureResultCallback() {
+            override fun onCompleted(d: GestureDescription?) {
+                if (!playing) return
+                if (p.cont) dispatchPiece(i + 1, sd) else afterPiece(i)
+            }
+            override fun onCancelled(d: GestureDescription?) {
+                if (playing) { stopPlay(); toast("تم إلغاء الحركة") }
+            }
+        }, null)
+        if (!ok) { stopPlay(); toast("تعذر تنفيذ الحركة") }
+    }
+
+    // بعد قطعة ما بعدها استمرار: نشغّل لمسات الفراغ وننتظر القطعة اللي بعدها
+    private fun afterPiece(i: Int) {
+        if (!playing) return
+        val p = pieces[i]
+        val end = p.abs + p.dur
+        val last = i + 1 >= pieces.size
+        val limit = if (last) Long.MAX_VALUE else pieces[i + 1].abs
+        var tailEnd = end
+        for ((k, t) in tapList.withIndex()) {
+            if (tapFired[k]) continue
+            if (t.start >= end && t.start < limit) {
+                tapFired[k] = true
+                main.postDelayed({ if (playing) fireTap(t) }, maxOf(t.start - end, 0L))
+                if (last) tailEnd = maxOf(tailEnd, t.start + t.dur)
+            }
+        }
+        if (!last) main.postDelayed({ dispatchPiece(i + 1, null) }, maxOf(limit - end, 0L))
+        else main.postDelayed({ endLoop() }, maxOf(tailEnd - end, 0L) + 50)
+    }
+
+    // يرفع الإصبع لو وقفت الإعادة والعصا لسه ممسوكة
+    private fun releaseHeld() {
+        val s = lastKeyStroke ?: return
+        lastKeyStroke = null
+        try {
+            val path = Path().apply { moveTo(lastEndX, lastEndY); lineTo(lastEndX + 1f, lastEndY) }
+            val g = GestureDescription.Builder().addStroke(s.continueStroke(path, 0, 1, false)).build()
+            dispatchGesture(g, null, null)
+        } catch (_: Exception) {}
+    }
+
     // ================= الحفظ =================
-    private fun save() {
+    private fun encode(list: List<Stroke>): String {
         val sb = StringBuilder()
-        val list = synchronized(strokes) { strokes.toList() }
         for (s in list) {
             sb.append(s.start).append('|')
             sb.append(s.pts.joinToString(";") { "${it.t}:${it.x}:${it.y}" })
             sb.append('\n')
         }
+        return sb.toString()
+    }
+
+    private fun decode(txt: String, into: MutableList<Stroke>) {
+        for (line in txt.lines()) {
+            if (line.isBlank()) continue
+            val parts = line.split("|")
+            val pts = parts[1].split(";").map {
+                val p = it.split(":")
+                Pt(p[0].toLong(), p[1].toFloat(), p[2].toFloat())
+            }
+            into.add(Stroke(parts[0].toLong(), pts))
+        }
+    }
+
+    private fun save() {
+        val sl = synchronized(strokes) { strokes.toList() }
+        val tl = synchronized(taps) { taps.toList() }
         prefs.edit()
-            .putString("strokes", sb.toString())
+            .putString("strokes", encode(sl))
+            .putString("taps", encode(tl))
+            .putString("segs", segs.joinToString(";") { "${it.start},${it.end},${it.dx},${it.dy}" })
             .putInt("rep", repeatTarget)
             .putLong("int", intervalMs)
-            .putBoolean("live", liveMode)
+            .putInt("mode", modeIdx)
+            .putFloat("joyX", joyX)
+            .putFloat("joyY", joyY)
+            .putInt("rad", radDp)
             .apply()
     }
 
@@ -628,21 +986,24 @@ class MacroService : AccessibilityService() {
         try {
             repeatTarget = prefs.getInt("rep", 0)
             intervalMs = prefs.getLong("int", 500L)
-            liveMode = prefs.getBoolean("live", false)
-            synchronized(strokes) {
-                strokes.clear()
-                val txt = prefs.getString("strokes", "") ?: ""
-                for (line in txt.lines()) {
-                    if (line.isBlank()) continue
-                    val parts = line.split("|")
-                    val pts = parts[1].split(";").map {
-                        val p = it.split(":")
-                        Pt(p[0].toLong(), p[1].toFloat(), p[2].toFloat())
-                    }
-                    strokes.add(Stroke(parts[0].toLong(), pts))
-                }
+            modeIdx = prefs.getInt("mode", 0)
+            joyX = prefs.getFloat("joyX", -1f)
+            joyY = prefs.getFloat("joyY", -1f)
+            radDp = prefs.getInt("rad", 80)
+            segs.clear()
+            val st = prefs.getString("segs", "") ?: ""
+            for (part in st.split(";")) {
+                if (part.isBlank()) continue
+                val f = part.split(",")
+                segs.add(Seg(f[0].toLong(), f[1].toLong(), f[2].toInt(), f[3].toInt()))
             }
-        } catch (_: Exception) { synchronized(strokes) { strokes.clear() } }
+            synchronized(strokes) { strokes.clear(); decode(prefs.getString("strokes", "") ?: "", strokes) }
+            synchronized(taps) { taps.clear(); decode(prefs.getString("taps", "") ?: "", taps) }
+        } catch (_: Exception) {
+            synchronized(strokes) { strokes.clear() }
+            synchronized(taps) { taps.clear() }
+            segs.clear()
+        }
     }
 
     private fun toast(m: String) = main.post { Toast.makeText(this, m, Toast.LENGTH_SHORT).show() }
